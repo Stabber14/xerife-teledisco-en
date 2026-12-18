@@ -1,0 +1,257 @@
+'use strict';
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, safeStorage, nativeImage, dialog } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const { Engine } = require('./src/engine');
+const { spawn } = require('child_process');
+const { winfspInstalled } = require('./src/mount');
+const QRCode = require('qrcode');
+
+const YT_URL = 'https://www.youtube.com/@xerifetech';
+
+if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+
+// Versão portátil: guarda tudo ao lado do .exe
+const portableDir = process.env.PORTABLE_EXECUTABLE_DIR;
+const dataDir = portableDir ? path.join(portableDir, 'TeleDisco-dados') : path.join(app.getPath('userData'), 'dados');
+fs.mkdirSync(dataDir, { recursive: true });
+const configFile = path.join(dataDir, 'config.json');
+const rclonePath = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'rclone.exe') : path.join(__dirname, 'vendor', 'rclone.exe');
+const iconPath = path.join(__dirname, 'assets', 'icon.ico');
+const winfspMsi = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'winfsp.msi') : path.join(__dirname, 'vendor', 'winfsp.msi');
+
+// ---------- Config com segredos cifrados (safeStorage / DPAPI do Windows) ----------
+const SECRET_KEYS = ['apiHash', 'session'];
+// Registro em arquivo (dados\registro.log) — ajuda a entender problemas sem precisar de console.
+const arqRegistro = path.join(dataDir, 'registro.log');
+function registrar(line) {
+  try {
+    const st = fs.statSync(arqRegistro);
+    if (st.size > 1024 * 1024) fs.renameSync(arqRegistro, arqRegistro + '.1');
+  } catch {}
+  try { fs.appendFileSync(arqRegistro, line + '\r\n'); } catch {}
+}
+
+function loadConfig() {
+  let raw = {};
+  try { raw = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') registrar('config.json unreadable: ' + e.message); }
+  const cfg = { ...raw };
+  registrar(`--- Starting v${app.getVersion()} (${app.isPackaged ? 'installed' : 'dev'}) data=${dataDir} crypto=${safeStorage.isEncryptionAvailable()}`);
+  for (const k of SECRET_KEYS) {
+    if (raw[k + 'Enc']) {
+      try { cfg[k] = safeStorage.decryptString(Buffer.from(raw[k + 'Enc'], 'base64')); registrar(`${k}: read (${cfg[k].length})`); }
+      catch (e) { cfg[k] = ''; registrar(`${k}: could NOT decrypt: ${e.message}`); }
+      delete cfg[k + 'Enc'];
+    } else registrar(`${k}: ${raw[k] ? 'in plain text' : 'not saved'}`);
+  }
+  return cfg;
+}
+function saveConfig(cfg) {
+  const out = { ...cfg };
+  for (const k of SECRET_KEYS) {
+    if (out[k] && safeStorage.isEncryptionAvailable()) { out[k + 'Enc'] = safeStorage.encryptString(out[k]).toString('base64'); delete out[k]; }
+  }
+  const tmp = configFile + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(out, null, 2));
+  fs.renameSync(tmp, configFile);
+}
+
+let win = null;
+let tray = null;
+let engine = null;
+let quitting = false;
+let config = {};
+
+function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
+
+function createWindow() {
+  const disp = require('electron').screen.getPrimaryDisplay().workAreaSize;
+  const w = Math.min(1440, Math.max(720, disp.width - 24));
+  const h = Math.min(920, Math.max(600, disp.height - 24));
+  win = new BrowserWindow({
+    width: w, height: h, minWidth: 720, minHeight: 600,
+    backgroundColor: '#070b12',
+    title: 'Xerife TeleDisco',
+    icon: iconPath,
+    autoHideMenuBar: true,
+    show: !process.argv.includes('--oculto'),
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.webContents.once('did-finish-load', () => win.webContents.setZoomFactor(0.7));
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  if (process.env.TELEDISCO_SHOT && !app.isPackaged) { // teste: salva print da janela e fecha
+    win.webContents.on('did-finish-load', () => setTimeout(async () => {
+      fs.writeFileSync(process.env.TELEDISCO_SHOT, (await win.webContents.capturePage()).toPNG());
+      quitting = true; app.exit(0);
+    }, 2500));
+  }
+  win.on('close', (e) => {
+    if (quitting) return;
+    e.preventDefault();
+    win.hide();
+    if (!config.trayHintShown && tray) {
+      tray.displayBalloon({ title: 'Xerife TeleDisco', content: 'Still running here in the tray. The drive stays mounted.', iconType: 'info' });
+      config.trayHintShown = true; saveConfig(config);
+    }
+    if (!config.ytOpened) { config.ytOpened = true; saveConfig(config); shell.openExternal(YT_URL); }
+  });
+}
+
+function updateTray(state) {
+  if (!tray) return;
+  const m = state && state.mounted;
+  tray.setToolTip(m ? `Xerife TeleDisco — drive ${m.letter}: mounted` : 'Xerife TeleDisco');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Xerife TeleDisco', click: () => { win.show(); win.focus(); } },
+    m ? { label: `Open drive ${m.letter}:`, click: () => shell.openPath(`${m.letter}:\\`) } : { label: 'Mount drive', enabled: state && state.status === 'conectado', click: () => doMount() },
+    m ? { label: 'Unmount', click: () => engine.unmount() } : { type: 'separator' },
+    { type: 'separator' },
+    { label: 'Quit', click: () => quitApp() },
+  ]));
+}
+
+// ---------- WinFsp (vem junto no app): sem ele a unidade fica limitada a arquivos de 50 MB ----------
+let instalandoWinfsp = null;
+function instalarWinfsp() {
+  if (winfspInstalled()) return Promise.resolve(true);
+  if (!fs.existsSync(winfspMsi)) return Promise.resolve(false);
+  if (instalandoWinfsp) return instalandoWinfsp;
+  engine.log('Installing WinFsp (drive component). Confirm the Windows permission prompt...');
+  instalandoWinfsp = new Promise((resolve) => {
+    const p = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'msiexec.exe'), ['/i', winfspMsi, '/passive', '/norestart'], { windowsHide: false });
+    p.on('error', () => resolve(-1));
+    p.on('exit', (code) => resolve(code));
+  }).then((code) => {
+    const ok = winfspInstalled();
+    engine.log(ok ? 'WinFsp installed: drive with no size limit.' : `WinFsp was not installed (code ${code}). The drive will work in limited mode.`);
+    instalandoWinfsp = null;
+    engine._emit();
+    return ok;
+  });
+  return instalandoWinfsp;
+}
+
+async function doMount(letter) {
+  if (engine.mounter.letter) return engine.state();
+  // primeira montagem sem WinFsp: instala sozinho (uma vez; depois só pelo botão)
+  if (!winfspInstalled() && !config.winfspPerguntado) {
+    config.winfspPerguntado = true; saveConfig(config);
+    await instalarWinfsp();
+  }
+  try { return await engine.mount(letter); }
+  catch (e) { engine.log('Mount error:', e.message); throw e; }
+}
+
+async function quitApp() {
+  const busy = engine && engine.server && [...engine.server.active.values()].some((a) => a.type === 'uploading' || a.type === 'receiving');
+  if (busy) {
+    const r = await dialog.showMessageBox(win, { type: 'warning', buttons: ['Wait', 'Quit anyway'], defaultId: 0, cancelId: 0, title: 'Upload in progress', message: 'Files are being sent to Telegram. If you quit now, they will be re-sent the next time the drive is mounted.' });
+    if (r.response === 0) return;
+  }
+  quitting = true;
+  try { await engine.shutdown(); } catch {}
+  app.quit();
+}
+
+app.whenReady().then(async () => {
+  app.setAppUserModelId('tech.xerife.teledisco');
+  config = loadConfig();
+  engine = new Engine({
+    dataDir, rclonePath, config,
+    saveConfig: (c) => { config = c; saveConfig(c); },
+    log: (line) => { console.log(line); registrar(line); },
+    onState: (s) => { send('estado', s); updateTray(s); },
+  });
+  // depois de qualquer login (QR, telefone ou reconexão) monta a unidade sozinho
+  engine.onLoggedIn = () => { if (config.autoMount !== false) doMount().then(() => engine.refreshLetters()).catch(() => {}); };
+  createWindow();
+  tray = new Tray(nativeImage.createFromPath(iconPath));
+  tray.on('click', () => { win.show(); win.focus(); });
+  updateTray(engine.state());
+  engine.refreshLetters();
+
+  // reconecta sozinho e monta se estava configurado
+  try {
+    await engine.resume();
+  } catch (e) { engine.log('Reconnect failed:', e.message); }
+  engine.refreshLetters();
+});
+
+app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
+app.on('before-quit', (e) => { if (!quitting) { e.preventDefault(); quitApp(); } });
+
+// ---------- IPC (só invoke; o renderer não tem Node) ----------
+const wrap = (fn) => async (_e, ...args) => {
+  try { return { ok: true, data: await fn(...args) }; }
+  catch (e) { const m = traduz(e); if (engine) engine.log('Erro:', m); return { ok: false, error: m }; }
+};
+function traduz(e) {
+  const m = e.errorMessage || e.message || String(e);
+  const map = {
+    PHONE_NUMBER_INVALID: 'Invalid phone number. Enter country + area code, e.g. +1 000 000-0000',
+    PHONE_CODE_INVALID: 'Incorrect code.',
+    PHONE_CODE_EXPIRED: 'Code expired. Request another one.',
+    PASSWORD_HASH_INVALID: 'Incorrect two-step verification password.',
+    API_ID_INVALID: 'This copy of TeleDisco has an invalid app key. Download the newest version.',
+    FLOOD_WAIT: 'Too many attempts. Wait a few minutes.',
+    PHONE_NUMBER_BANNED: 'This number is banned by Telegram.',
+  };
+  for (const k of Object.keys(map)) if (m.includes(k)) return map[k];
+  return m;
+}
+
+ipcMain.handle('estado', wrap(async () => engine.state()));
+ipcMain.handle('enviarCodigo', wrap((phone) => engine.sendCode(phone)));
+ipcMain.handle('entrar', wrap((code) => engine.signIn(code)));
+ipcMain.handle('senha', wrap((pw) => engine.checkPassword(pw)));
+ipcMain.handle('qrIniciar', wrap(() => { engine.startQr().catch((e) => send('erro', traduz(e))); return true; }));
+ipcMain.handle('qrCancelar', wrap(() => engine.cancelQr()));
+ipcMain.handle('pararReconexao', wrap(() => engine.pararReconexao()));
+ipcMain.handle('limparPrevias', wrap(() => engine.limparPrevias()));
+ipcMain.handle('montar', wrap((letter) => doMount(letter)));
+ipcMain.handle('desmontar', wrap(() => engine.unmount()));
+ipcMain.handle('instalarWinfsp', wrap(async () => {
+  const ok = await instalarWinfsp();
+  if (!ok) throw new Error('WinFsp was not installed. Try again and click "Yes" when Windows asks for permission.');
+  // estava no modo limitado: remonta no modo completo
+  if (engine.mounter.letter && engine.mounter.mode !== 'rclone') { const L = engine.mounter.letter; await engine.unmount(); await doMount(L); }
+  return true;
+}));
+ipcMain.handle('abrirUnidade', wrap(() => { if (engine.mounter.letter) shell.openPath(`${engine.mounter.letter}:\\`); }));
+ipcMain.handle('letras', wrap(() => engine.refreshLetters()));
+ipcMain.handle('backup', wrap(() => engine.backupNow()));
+ipcMain.handle('conversas', wrap(() => engine.listarConversas()));
+ipcMain.handle('salvarSync', wrap((o) => engine.salvarSync(o)));
+ipcMain.handle('sincronizar', wrap(() => { engine.sincronizar().catch((e) => send('erro', traduz(e))); return true; }));
+ipcMain.handle('buscarMudancas', wrap(() => engine.buscarMudancas()));
+ipcMain.handle('reativarPasta', wrap((k) => engine.reativarPasta(k)));
+ipcMain.handle('sair', wrap(async () => { await engine.logout(); }));
+ipcMain.handle('abrirLink', wrap((which) => shell.openExternal(which === 'tg' ? 'https://t.me/xerifetech' : YT_URL)));
+ipcMain.handle('telQr', async (_e, url) => {
+  if (!url || !/^http:\/\//.test(String(url))) return '';
+  try { return await QRCode.toDataURL(String(url), { margin: 1, width: 320, color: { dark: '#04121a', light: '#ffffff' } }); }
+  catch { return ''; }
+});
+ipcMain.handle('abrirUrl', wrap((url) => {
+  const u = String(url || '');
+  if (!/^http:\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|127\.0\.0\.1)/.test(u)) throw new Error('Invalid phone address');
+  return shell.openExternal(u);
+}));
+ipcMain.handle('abrirDados', wrap(() => shell.openPath(dataDir)));
+ipcMain.handle('opcoes', wrap(() => ({
+  autoMount: config.autoMount !== false,
+  autoStart: app.getLoginItemSettings().openAtLogin,
+  cacheSizeGB: config.cacheSizeGB || 10,
+  miniaturas: config.miniaturas !== false,
+  portable: !!portableDir,
+})));
+ipcMain.handle('salvarOpcoes', wrap((o) => {
+  if ('autoMount' in o) config.autoMount = !!o.autoMount;
+  if ('cacheSizeGB' in o) engine.setCacheSize(o.cacheSizeGB);
+  if ('miniaturas' in o) engine.setMiniaturas(o.miniaturas);
+  if ('autoStart' in o) app.setLoginItemSettings({ openAtLogin: !!o.autoStart, path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: ['--oculto'] });
+  saveConfig(config);
+  return true;
+}));
